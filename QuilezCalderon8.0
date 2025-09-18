@@ -1,0 +1,132 @@
+# Mall Customers Clustering - SOLUCIÓN (.R / .Rmd)
+# Requisitos: packages ggplot2, dplyr, tidyr, cluster, factoextra (opcional)
+# install.packages(c("ggplot2","dplyr","tidyr","cluster","factoextra"))
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(cluster)
+
+set.seed(123)
+
+# 1) Carga
+df <- read.csv("Mall_Customers.csv", stringsAsFactors = FALSE)
+
+# 2) Exploración rápida
+dim(df); str(df); summary(df)
+
+# 2) Limpieza + renombrado
+# Normalizar nombres comunes del dataset (Kaggle: "CustomerID","Gender","Age","Annual Income (k$)","Spending Score (1-100)")
+df <- df %>%
+  rename(
+    customer_id = matches("Customer.?ID", ignore.case = TRUE),
+    Genre       = matches("^Gender|^Genre", ignore.case = TRUE),
+    Age         = matches("^Age$", ignore.case = TRUE),
+    `Annual Income (k$)` = matches("Annual\\s*Income", ignore.case = TRUE),
+    `Spending Score (1-100)` = matches("Spending\\s*Score", ignore.case = TRUE)
+  )
+
+# Codificación de 'Genre' (1 = masculino, 0 = femenino)
+df$Genre <- ifelse(tolower(df$Genre) %in% c("male","masculino","m"), 1, 0)
+
+# 2) Normalización de variables clave
+df <- df %>%
+  mutate(
+    income_scaled  = as.numeric(scale(`Annual Income (k$)`)),
+    score_scaled   = as.numeric(scale(`Spending Score (1-100)`))
+  )
+
+# 3) Exploración de variables (opcional: comentar si no se desea visualizar)
+# ggplot(df, aes(Age)) + geom_histogram(bins = 20)
+# ggplot(df, aes(`Annual Income (k$)`)) + geom_histogram(bins = 20)
+# ggplot(df, aes(`Spending Score (1-100)`)) + geom_histogram(bins = 20)
+
+# 4) Entrenamiento de modelos -----------------------------------------------
+
+# Matriz para clustering (ejemplo clásico con ingreso y score escalados)
+X <- df %>% select(income_scaled, score_scaled) %>% as.matrix()
+
+# K-Means: método del codo
+wss <- sapply(2:6, function(k){
+  kmeans(X, centers = k, nstart = 25, iter.max = 100)$tot.withinss
+})
+elbow_df <- data.frame(k = 2:6, tot_withinss = wss)
+
+# Elegir k por codo (automático simple: mayor caída relativa)
+drops <- c(NA, diff(wss))
+k_opt <- elbow_df$k[which.min(drops, na.rm = TRUE)]
+if (length(k_opt) == 0 || is.infinite(k_opt) || is.na(k_opt)) k_opt <- 5  # fallback razonable
+
+km <- kmeans(X, centers = k_opt, nstart = 50, iter.max = 200)
+df$cluster_kmeans <- factor(km$cluster)
+
+# Clustering jerárquico (ward.D + dist euclídea)
+d   <- dist(X, method = "euclidean")
+hc  <- hclust(d, method = "ward.D")
+# Cortar en mismo número de clusters que kmeans para comparación justa
+hc_k <- cutree(hc, k = k_opt)
+df$cluster_hc <- factor(hc_k)
+
+# 5) Evaluación por Silueta ---------------------------------------------------
+sil_km <- silhouette(as.integer(df$cluster_kmeans), dist = d)
+sil_hc <- silhouette(as.integer(df$cluster_hc),     dist = d)
+
+avg_sil_km <- mean(sil_km[, "sil_width"])
+avg_sil_hc <- mean(sil_hc[, "sil_width"])
+
+best_model <- ifelse(avg_sil_km >= avg_sil_hc, "KMeans", "Jerárquico")
+
+cat("\n--- Silueta promedio ---\n")
+cat(sprintf("K-Means (k=%d): %.4f\n", k_opt, avg_sil_km))
+cat(sprintf("Jerárquico (k=%d): %.4f\n", k_opt, avg_sil_hc))
+cat(sprintf("Mejor modelo: %s\n", best_model))
+
+# 6) Análisis descriptivo de segmentos ---------------------------------------
+cluster_col <- ifelse(best_model == "KMeans", "cluster_kmeans", "cluster_hc")
+
+perfil_clusters <- df %>%
+  group_by(.data[[cluster_col]]) %>%
+  summarise(
+    n                = n(),
+    edad_media       = mean(Age, na.rm = TRUE),
+    ingreso_medio_k  = mean(`Annual Income (k$)`, na.rm = TRUE),
+    gasto_medio      = mean(`Spending Score (1-100)`, na.rm = TRUE),
+    prop_masculino   = mean(Genre, na.rm = TRUE)
+  ) %>%
+  arrange(.data[[cluster_col]])
+
+print(perfil_clusters)
+
+# 7) Visualizaciones ----------------------------------------------------------
+# Elbow
+ggplot(elbow_df, aes(k, tot_withinss)) +
+  geom_line() + geom_point() +
+  labs(title = "Método del codo (K-Means)", x = "k", y = "Suma de cuadrados interna")
+
+# Dendrograma jerárquico
+plot(hc, labels = FALSE, main = "Dendrograma (ward.D, distancia euclídea)")
+rect.hclust(hc, k = k_opt, border = "gray40")
+
+# Scatter K-Means
+ggplot(df, aes(income_scaled, score_scaled, color = cluster_kmeans)) +
+  geom_point(alpha = 0.8, size = 2) +
+  labs(title = sprintf("Clusters K-Means (k=%d)", k_opt),
+       x = "Ingreso (escalado)", y = "Spending Score (escalado)") +
+  theme_minimal()
+
+# Scatter Jerárquico
+ggplot(df, aes(income_scaled, score_scaled, color = cluster_hc)) +
+  geom_point(alpha = 0.8, size = 2) +
+  labs(title = sprintf("Clusters Jerárquico (k=%d)", k_opt),
+       x = "Ingreso (escalado)", y = "Spending Score (escalado)") +
+  theme_minimal()
+
+# 8) Interpretación básica (impresión simple)
+cat("\n--- Interpretación básica por cluster (modelo seleccionado) ---\n")
+apply(perfil_clusters, 1, function(row) {
+  cat(sprintf(
+    "Cluster %s: n=%s | Edad media=%.1f | Ingreso medio=%.1f k$ | Gasto medio=%.1f | %% masculino=%.0f%%\n",
+    row[[1]], row[["n"]], row[["edad_media"]], row[["ingreso_medio_k"]],
+    row[["gasto_medio"]], 100*as.numeric(row[["prop_masculino"]])
+  ))
+})
